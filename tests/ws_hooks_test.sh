@@ -158,8 +158,9 @@ assert_contains "refusal reason shown" "$OUT" "open PRs on nowin"
 assert_dir "workspace kept" "$WS_ROOT/nowin/repo"
 assert_eq "deleted not fired on refusal" "$(hooks_fired)" "pre-delete "
 
-# wsd steps out of the workspace before deleting; on refusal it must step back
-# in, so WS_NAME is still set and a bare `wsd -f` retries the same workspace.
+# wsd is `ws delete`, a separate process: it never moves the calling shell, so
+# after a refusal WS_NAME is still set and a bare `wsd -f` retries the same
+# workspace.
 zws "cd '$WS_ROOT/nowin/repo'; wsd; print -r -- \"PWD=\$PWD WS_NAME=\$WS_NAME\""
 assert_eq "wsd refused rc" "$RC" 0
 assert_contains "wsd refusal leaves you where you were" "$OUT" "PWD=$WS_ROOT/nowin/repo WS_NAME=nowin"
@@ -204,7 +205,7 @@ hook pre-delete '[ "$WS_NAME" = m2 ] && exit 1; exit 0'
 reset_log
 zws "cd '$WS_ROOT/m2/repo'; wsd m1 m2 m3; echo \"RC=\$? PWD=\$PWD\""
 assert_contains "rc is the failure's" "$OUT" "RC=1 "
-assert_contains "refused one you stood in: you're back in it" "$OUT" "PWD=$WS_ROOT/m2/repo"
+assert_contains "refused one you stood in: you're still in it" "$OUT" "PWD=$WS_ROOT/m2/repo"
 assert_contains "failure summarised" "$OUT" "1 of 3 workspace(s) not deleted: m2"
 assert_no_dir "m1 removed" "$WS_ROOT/m1"
 assert_dir "m2 kept" "$WS_ROOT/m2/repo"
@@ -212,7 +213,7 @@ assert_no_dir "m3 removed (after the refusal)" "$WS_ROOT/m3"
 hook pre-delete
 zws "_ws_create '$WS_SRC_ROOT/repo' m4 --no-window"
 zws "cd '$WS_ROOT/m2/repo'; wsd -f m2 m4; echo \"RC=\$? PWD=\$PWD\""
-assert_contains "all deleted rc 0, stepped out" "$OUT" "RC=0 PWD=$WS_SRC_ROOT"
+assert_contains "all deleted rc 0; the calling shell is not moved" "$OUT" "RC=0 PWD=$WS_ROOT/m2/repo"
 assert_no_dir "m2 removed" "$WS_ROOT/m2"
 assert_no_dir "m4 removed" "$WS_ROOT/m4"
 
@@ -274,8 +275,10 @@ assert_eq "_ws_from_pwd / _ws_export_name trigger no chpwd hooks" "$(wc -l <"$T/
 
 echo "== WS_SRC_ROOT / WS_STATE"
 zws "_ws_resolve_main_clone other"; assert_eq "bare name → \$WS_SRC_ROOT/<name>" "$OUT" "$WS_SRC_ROOT/other"
-zws "cd '$WS_ROOT/myws/repo'; tv() { :; }; wt; cat \"\$WS_STATE\""
-assert_eq "wt writes the workspace to WS_STATE" "$OUT" "$WS_ROOT/myws"
+printf '#!/usr/bin/env bash\necho "tv $*"\n' >"$T/bin/tv"; chmod +x "$T/bin/tv"
+zws "cd '$WS_ROOT/myws/repo'; '$here/../bin/ws' pick repos; cat \"\$WS_STATE\""
+assert_eq "ws pick repos writes the workspace to WS_STATE, opens the wt channel" "$OUT" "tv wt
+$(cd "$WS_ROOT/myws" && pwd -P)"
 zws "echo \$WS_STATE"; assert_eq "WS_STATE honours the override" "$OUT" "$T/tv-ws"
 zws "env | grep -c '^WS_STATE='"; assert_eq "WS_STATE is exported" "$OUT" "1"
 

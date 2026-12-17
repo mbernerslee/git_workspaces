@@ -3,7 +3,7 @@ name = "wt"
 description = "Switch worktrees in the current workspace"
 
 [source]
-command = "wt-list.sh"
+command = "ws __tv worktrees"
 
 [preview]
 command = "cd '{}' && git branch --show-current && echo '---' && git log --oneline -10 && echo '---' && git status -s"
@@ -14,7 +14,7 @@ ctrl-n = "actions:add"
 
 [actions.switch]
 description = "Switch into this worktree (runs the switch hook)"
-command = "wt-switch.sh '{}'"
+command = "ws switch '{}'"
 mode = "execute"
 
 [actions.add]

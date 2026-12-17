@@ -3,7 +3,7 @@ name = "wt-add"
 description = "Pick a repo from $WS_SRC_ROOT to add to the current workspace"
 
 [source]
-command = "src-repos-list.sh \"$(cat \"${WS_STATE:-/tmp/tv-ws}\" 2>/dev/null)\""
+command = "ws __tv src-repos \"$(cat \"${WS_STATE:-/tmp/tv-ws}\" 2>/dev/null)\""
 
 [preview]
 command = "git -C '{}' log --oneline -15 2>/dev/null"
@@ -13,5 +13,5 @@ enter = "actions:add"
 
 [actions.add]
 description = "Add this repo as a worktree to the current workspace"
-command = "wt-add.sh '{}'"
+command = "ws add --picked '{}'"
 mode = "execute"

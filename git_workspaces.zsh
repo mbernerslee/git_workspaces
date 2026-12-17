@@ -9,30 +9,13 @@
 # not this file's business: at each lifecycle point it runs an optional user
 # hook from $WS_HOOKS_DIR (default ~/.config/ws/hooks) — see _ws_hook below.
 #
-# Commands:
-#   wsc [--bg] <branch>   create a workspace from the current repo (--bg: tell
-#                         the `created` hook not to switch to it)
-#   wsa <repo> [repo...]  add repos to the workspace you're standing in
-#   wsd [-f] [name|path ...]  delete workspaces (worktrees + dir; branches
-#                         kept); several names = delete each, carrying on past
-#                         refusals; no name = the one you're in, and you stay
-#                         in it if the delete is refused (so `wsd -f` retries)
-#   wsp [--yes] [--force] purge every workspace the `active` hook doesn't list
-#                         (--force includes ones with uncommitted changes or a
-#                         refusing pre-delete hook)
-#   ws                    TV: workspaces — enter=switch, ctrl-g=drill into repos,
-#                         ctrl-n=new, ctrl-d=delete
-#   wt                    TV: worktrees in the current workspace — enter=switch,
-#                         ctrl-n=add
-#
-#   ws-snapshot.sh        make / inspect build snapshots new worktrees start
-#                         from (see "Snapshots" below); WS_FRESH=1 bypasses them
-#
-# (ctrl-g avoids the built-in ctrl-l=toggle_layout that shadowed the drill key.)
+# Commands: the `ws` binary (bin/ws) — `ws help` lists them. This file is the
+# library it runs on, plus what has to live in the interactive shell: the
+# wsc / wsa / wsd / wsp shorthands and the WS_NAME export (both at the bottom).
 #
 # Sourced from the user's zshrc (where the real echo_*/master_branch live) AND
-# directly by the tv helper scripts in bin/w{s,t}-*.sh — so the helpers
-# below are defined only as fallbacks when sourced standalone.
+# directly by bin/ws — so the helpers below are defined only as fallbacks when
+# sourced standalone.
 
 export WS_ROOT="${WS_ROOT:-$HOME/src/workspaces}"
 export WS_SRC_ROOT="${WS_SRC_ROOT:-$HOME/src}"
@@ -114,11 +97,11 @@ _ws_hook_header() {
 # WS_BRANCH, and WS_BG=1 when the caller asked for background):
 #   pre-create  before anything is made; non-zero ABORTS creation
 #   created     after every member is set up; WS_DIR = the new repo worktree
-#   switch      on ws/wt switching; WS_DIR = where the switch should land
+#   switch      on `ws switch`; WS_DIR = where the switch should land
 #   pre-delete  before deletion; 1 = refuse, 0 = go, other = unknown (warn, go)
 #   deleted     LAST thing _ws_delete does, after the dir is gone
-#   active      wsp only, no context vars: print the names of workspaces still
-#               "open" (one per line); non-zero = can't tell → wsp refuses
+#   active      `ws purge` only, no context vars: print the names of workspaces still
+#               "open" (one per line); non-zero = can't tell → it refuses
 _ws_hook() {
   local name="$1"; shift
   local hook="$WS_HOOKS_DIR/$name"
@@ -209,6 +192,81 @@ _ws_from_pwd() {
   echo "$root/${rest%%/*}"
 }
 
+# The branch a worktree (or clone) is on, read straight from its HEAD file —
+# no git process, so listing dozens of workspaces is instant. Empty when HEAD
+# is detached or the layout isn't recognised.
+_ws_head_branch() {
+  local gitdir="$1/.git" line
+  if [[ -f "$gitdir" ]]; then          # a worktree: .git is "gitdir: <path>"
+    line=$(<"$gitdir")
+    gitdir=${line#gitdir: }
+    [[ "$gitdir" == /* ]] || gitdir="$1/$gitdir"
+  fi
+  [[ -r "$gitdir/HEAD" ]] || return 0
+  line=$(<"$gitdir/HEAD")
+  [[ "$line" == "ref: refs/heads/"* ]] && print -r -- "${line#ref: refs/heads/}"
+}
+
+# _ws_list [--long] [--dirty] — print the workspace names, one per line, and
+# nothing else, so the output can be filtered and piped on (`ws delete -` reads
+# it). Nothing on stdout when there are no workspaces.
+# --long prints a row per workspace instead: name, member repos, branch (the
+# name is still the first field).
+# --dirty is --long with a `*` after each repo that has uncommitted changes.
+# That takes a `git status` per repo — most of a second each on a big one — so
+# they all run at once.
+_ws_list() {
+  setopt localoptions nobgnice nomonitor
+  local dirty="" long="" arg
+  for arg in "$@"; do
+    case "$arg" in
+      --dirty) dirty=1 long=1 ;;
+      --long)  long=1 ;;
+    esac
+  done
+  local -a dirs names branches repos members all
+  dirs=("$WS_ROOT"/*(/N))
+  if (( ! ${#dirs} )); then
+    print -r -- "No workspaces under $(_ws_tilde "$WS_ROOT")" >&2
+    return 0
+  fi
+  if [[ -z "$long" ]]; then
+    print -rl -- "${dirs[@]:t}"
+    return 0
+  fi
+  local ws member branch nw=0 bw=0 i tmp
+  local -A is_dirty
+  if [[ -n "$dirty" ]]; then
+    for member in "$WS_ROOT"/*/*(/N); do [[ -e "$member/.git" ]] && all+=("$member"); done
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/ws-list.XXXXXX") || return 1
+    {
+      for (( i = 1; i <= ${#all}; i++ )); do
+        git -C "$all[i]" status --porcelain 2>/dev/null | head -1 >"$tmp/$i" &
+      done
+      wait
+      for (( i = 1; i <= ${#all}; i++ )); do
+        [[ -s "$tmp/$i" ]] && is_dirty[$all[i]]=1
+      done
+    } always {
+      rm -rf "$tmp"
+    }
+  fi
+  for ws in "${dirs[@]}"; do
+    members=() branch=""
+    for member in "$ws"/*(/N); do
+      [[ -e "$member/.git" ]] || continue
+      [[ -z "$branch" ]] && branch=$(_ws_head_branch "$member")
+      members+=("${member:t}${is_dirty[$member]:+*}")
+    done
+    names+=("${ws:t}"); branches+=("${branch:--}"); repos+=("${${(j: :)members}:-(no repos)}")
+    (( ${#ws:t} > nw )) && nw=${#ws:t}
+    (( ${#repos[-1]} > bw )) && bw=${#repos[-1]}
+  done
+  for i in {1..${#names}}; do
+    print -r -- "${(r:nw:)names[i]}  ${(r:bw:)repos[i]}  ${branches[i]}"
+  done
+}
+
 # Recover a workspace's branch from one of its existing member repos.
 _ws_branch() {
   local workspace="$1" member branch
@@ -258,7 +316,7 @@ _ws_short_name() {
 #
 # Opt-in per repo: its .ws-init defines ws_build (the `build` phase), which
 # compiles the checkout it's run in (cwd = WS_DEST = the checkout). The main
-# clone is never touched beyond `git fetch`. Made by `ws-snapshot.sh`, normally
+# clone is never touched beyond `git fetch`. Made by `ws snapshot`, normally
 # on a schedule.
 
 _ws_snapshot_dir() { echo "$WS_SNAPSHOT_ROOT/${1:t}"; }
@@ -330,7 +388,7 @@ _ws_snapshot() {
     _ws_warn "clearing a stale snapshot lock (pid ${holder:-?} is gone)"
     rm -rf "$sdir/lock"; mkdir "$sdir/lock" || return 1
   fi
-  # This process's own pid — not $$, which in a background job (ws-snapshot.sh
+  # This process's own pid — not $$, which in a background job (ws snapshot
   # runs repos in parallel) is the parent's, so a stale-lock check would miss
   # an orphaned build that's still running.
   zmodload -F zsh/system p:sysparams 2>/dev/null
@@ -469,7 +527,7 @@ _ws_setup_worktree() {
   # `ws_delete` and dispatches on the phase, defining only the phase(s) it
   # cares about. All phases get the same context via env: WS_DEST / WS_BRANCH /
   # WS_MAIN_CLONE. A non-zero `pre` ABORTS creation — it is a precondition.
-  #   build  — not run here: `ws-snapshot.sh` runs it in the repo's snapshot
+  #   build  — not run here: `ws snapshot` runs it in the repo's snapshot
   #            checkout to compile a snapshot (see _ws_snapshot).
   #
   # When the repo has a usable snapshot (and WS_FRESH isn't set), the worktree
@@ -486,7 +544,7 @@ _ws_setup_worktree() {
       if [[ -n "${WS_FRESH:-}" ]]; then
         _ws_step snapshot "$repo: not using a snapshot (WS_FRESH set) — latest main, build from the main clone"
       else
-        _ws_step snapshot "$repo: no usable snapshot (see ws-snapshot.sh status) — build from the main clone"
+        _ws_step snapshot "$repo: no usable snapshot (see ws snapshot status) — build from the main clone"
       fi
     fi
   fi
@@ -934,222 +992,17 @@ _ws_delete() {
   return 0
 }
 
-# wsc [--bg] <branch> — create a workspace from the repo in the current directory.
-# Works whether you're in the repo's main clone or inside an existing worktree:
-# it resolves the main clone (where the true source lives) and bases the new
-# branch off origin's default, so you can spin up a fresh workspace from within
-# another one without inheriting its branch. --bg tells the `created` hook not
-# to switch to the new workspace.
-function wsc() {
-  local bg="" branch="" arg
-  for arg in "$@"; do
-    case "$arg" in
-      --bg) bg="--bg" ;;
-      *) branch="$arg" ;;
-    esac
-  done
-  if [[ -z "$branch" ]]; then
-    echo_failure "Usage: wsc [--bg] <branch-name>"
-    return 1
-  fi
-  # The first `git worktree list` entry is the main clone, even from a worktree.
-  local main_clone_parts=(${=$(git worktree list 2>/dev/null | head -1)})
-  local main_clone="${main_clone_parts[1]}"
-  if [[ -z "$main_clone" ]]; then
-    echo_failure "Not in a git repo"
-    return 1
-  fi
-  _ws_create "$main_clone" "$branch" $bg
-}
-
-# wsa <repo> [repo...] — add repos to the workspace the current dir lives in.
-function wsa() {
-  if [[ -z "$1" ]]; then
-    echo_failure "Usage: wsa <repo> [repo2 ...]"
-    return 1
-  fi
-  local workspace=$(_ws_from_pwd)
-  if [[ -z "$workspace" ]]; then
-    echo_failure "Must be inside a workspace under $WS_ROOT"
-    return 1
-  fi
-  _ws_add "$workspace" "$@"
-  [[ -n "$_WS_LAST_ADDED" ]] && cd "$_WS_LAST_ADDED"
-}
-
-# wsd [-f] [name|path ...] — delete one or more workspaces (defaults to the
-# one you're standing in). Each is deleted independently: a refusal or failure
-# on one doesn't stop the rest; the rc is the last failure's (0 if all went).
-function wsd() {
-  local workspace force="" arg
-  local -a workspaces
-  for arg in "$@"; do
-    case "$arg" in
-      --force|-f) force=1 ;;
-      *)
-        if [[ "$arg" == */* || "$arg" == "~"* ]]; then
-          workspaces+=("${arg/#\~/$HOME}")
-        else
-          workspaces+=("$WS_ROOT/$arg")
-        fi
-        ;;
-    esac
-  done
-  if (( ${#workspaces} == 0 )); then
-    workspace=$(_ws_from_pwd)
-    if [[ -z "$workspace" ]]; then
-      echo_failure "Not inside a workspace; pass one or more: wsd [--force] <name>..."
-      return 1
-    fi
-    workspaces=("$workspace")
-  fi
-
-  # If we're standing inside a workspace we're deleting, step out first —
-  # and step back in if it survives (e.g. pre-delete refused), so WS_NAME
-  # is restored and a bare `wsd -f` retries the same workspace.
-  local cwd=$(pwd -P) back=$PWD
-  local real
-  for workspace in "${workspaces[@]}"; do
-    real=${workspace:A}
-    [[ "$cwd" == "$real" || "$cwd" == "$real"/* ]] && { cd "$WS_SRC_ROOT"; break; }
-  done
-
-  local rc=0 one_rc
-  local -a failed
-  for workspace in "${workspaces[@]}"; do
-    _ws_delete "$workspace" ${force:+--force}
-    one_rc=$?
-    (( one_rc )) && { rc=$one_rc; failed+=("${workspace:t}"); }
-  done
-
-  [[ "$PWD" != "$back" && -d "$back" ]] && cd "$back"
-  if (( ${#workspaces} > 1 && ${#failed} )); then
-    echo_failure "${#failed} of ${#workspaces} workspace(s) not deleted: ${(j:, :)failed}"
-  fi
-  return $rc
-}
-
-# wsp [--yes] [--force] — purge inactive workspaces: delete every workspace
-# the user's `active` hook does not list (with no hook, every workspace is a
-# candidate — the per-workspace gates below still apply). Workspaces with
-# uncommitted changes, or that the `pre-delete` hook refuses (e.g. open PRs),
-# are skipped unless --force — committed work is safe either way (branches are
-# kept), but dirt or an open PR's only-copy branch would be lost.
-# --yes skips the confirmation, for non-interactive callers; without it a
-# tty-less run safely aborts at the prompt.
-function wsp() {
-  local yes="" force="" arg
-  for arg in "$@"; do
-    case "$arg" in
-      --yes|-y)   yes=1 ;;
-      --force|-f) force=1 ;;
-      *) echo_failure "Usage: wsp [--yes] [--force]"; return 1 ;;
-    esac
-  done
-
-  # Which workspaces are still "open" is the user's `active` hook's call. If it
-  # can't tell (tmux down, fresh boot…) every workspace would look inactive —
-  # refuse rather than purge the world. No hook at all = no presentation layer
-  # = everything is a candidate.
-  local active hook_rc
-  active=$(_ws_hook active); hook_rc=$?
-  if (( hook_rc == 127 )); then
-    active=""
-  elif (( hook_rc != 0 )); then
-    echo_failure "active hook failed (rc $hook_rc) — can't tell which workspaces are open. Refusing; use wsd for individual deletes."
-    return 1
-  fi
-
-  local ws short repo dirty label
-  local -a purge labels skipped skipped_hook
-  for ws in "$WS_ROOT"/*(/N); do
-    short=$(basename "$ws")
-    print -r -- "$active" | grep -qxF "$short" && continue
-    dirty=0
-    for repo in "$ws"/*(/N); do
-      [[ -e "$repo/.git" ]] || continue
-      [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=1
-    done
-    # The pre-delete hook (open PRs, …) gates each candidate; quiet here, the
-    # summary line below reports the skips. _ws_delete asks it again for the
-    # ones actually deleted.
-    local refused=0
-    if [[ -z "$force" ]]; then
-      _ws_hook pre-delete WS_NAME="$short" WS_DIR="$ws" WS_ROOT_DIR="$ws" WS_BRANCH="$(_ws_branch "$ws" 2>/dev/null)" >/dev/null 2>&1
-      (( $? == 1 )) && refused=1
-    fi
-    if (( refused )); then
-      skipped_hook+=("$short")
-      continue
-    fi
-    if (( dirty )) && [[ -z "$force" ]]; then
-      skipped+=("$short")
-      continue
-    fi
-    purge+=("$ws")
-    label="$short"
-    (( dirty )) && label="$short (UNCOMMITTED CHANGES)"
-    labels+=("$label")
-  done
-
-  (( ${#skipped} )) && echo_warn "Skipping ${#skipped} with uncommitted changes (use --force to include): ${(j:, :)skipped}"
-  (( ${#skipped_hook} )) && echo_warn "Skipping ${#skipped_hook} refused by the pre-delete hook (use --force to include): ${(j:, :)skipped_hook}"
-  if (( ${#purge} == 0 )); then
-    echo_success "Nothing to purge — every workspace is active."
-    return 0
-  fi
-
-  _ws_step_top purge "inactive workspaces to delete (${#purge}):"
-  for label in "${labels[@]}"; do _ws_detail "$label"; done
-  if [[ -z "$yes" ]] && ! _ws_confirm "Delete these ${#purge} workspace(s)?"; then
-    echo_failure "Aborted — nothing deleted."
-    return 1
-  fi
-
-  # Step out first if we're standing inside one of the doomed workspaces.
-  local cwd=$(pwd -P)
-  for ws in "${purge[@]}"; do
-    [[ "$cwd" == "$ws"* ]] && { cd "$WS_SRC_ROOT"; break; }
-  done
-
-  for ws in "${purge[@]}"; do
-    _ws_delete "$ws" ${force:+--force}
-  done
-}
-
-# ws — TV picker over workspaces (enter drills into a workspace's repos).
-function ws() {
-  tv ws
-}
-
-# wt — TV picker over the worktrees in the current workspace.
-function wt() {
-  local workspace=$(_ws_from_pwd)
-  if [[ -z "$workspace" ]]; then
-    echo_failure "Not inside a workspace (cd into one under $WS_ROOT first)"
-    return 1
-  fi
-  echo "$workspace" > "$WS_STATE"
-  tv wt
-}
-
-# Complete wsa with the repos in ~/src (excluding the workspaces dir).
-_ws_src_repos() {
-  local -a repos
-  repos=("$WS_SRC_ROOT"/*(/N:t))
-  repos=(${repos:#${WS_ROOT:t}})
-  compadd -a repos
-}
-# Complete wsd with the existing workspace names.
-_ws_workspaces() {
-  local -a workspaces
-  workspaces=("$WS_ROOT"/*(/N:t))
-  compadd -a workspaces
-}
-if (( $+functions[compdef] )); then
-  compdef _ws_src_repos wsa
-  compdef _ws_workspaces wsd
-fi
+# Shorthands for the `ws` binary (bin/ws, next to this file) — the commands
+# themselves live there. Functions rather than aliases so they also work in
+# `zsh -c 'source …; wsc …'`, where an alias defined by the source is not
+# expanded. Called by path, so they work without bin/ on PATH.
+wsc() { "$_WS_HOME/bin/ws" create "$@" }
+wsa() { "$_WS_HOME/bin/ws" add "$@" }
+wsd() { "$_WS_HOME/bin/ws" delete "$@" }
+wsp() { "$_WS_HOME/bin/ws" purge "$@" }
+# `ws`, `wt` and `wsl` used to be functions defined here; a shell that still
+# carries one would shadow the binary.
+unfunction ws wt wsl 2>/dev/null
 
 # WS_NAME=<workspace short name> is exported whenever the shell is inside a
 # workspace (and unset when it leaves), so per-workspace tooling can find its

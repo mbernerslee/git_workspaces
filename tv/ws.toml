@@ -16,7 +16,7 @@ ctrl-d = "actions:delete"
 
 [actions.switch]
 description = "Switch to this workspace (runs the switch hook)"
-command = "ws-switch.sh '{}'"
+command = "ws switch '{}'"
 mode = "execute"
 
 [actions.repos]
@@ -31,5 +31,5 @@ mode = "execute"
 
 [actions.delete]
 description = "Delete the workspace (worktrees + dir; branches kept)"
-command = "ws-delete.sh '{}'"
+command = "ws delete '{}'"
 mode = "execute"

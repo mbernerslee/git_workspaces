@@ -3,7 +3,7 @@ name = "ws-new"
 description = "Pick a repo from $WS_SRC_ROOT to start a new workspace"
 
 [source]
-command = "src-repos-list.sh"
+command = "ws __tv src-repos"
 
 [preview]
 command = "git -C '{}' log --oneline -15 2>/dev/null"
@@ -13,5 +13,5 @@ enter = "actions:create"
 
 [actions.create]
 description = "Create a workspace from this repo (prompts for a branch)"
-command = "ws-create.sh '{}'"
+command = "ws create --repo '{}'"
 mode = "execute"

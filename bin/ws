@@ -1,0 +1,810 @@
+#!/usr/bin/env zsh
+# ws — multi-repo git worktree workspaces. `ws help` lists the commands.
+#
+# The one entry point for people, scripts, agents and the tv pickers. The
+# machinery is the library in ../git_workspaces.zsh; this file is argument
+# parsing and dispatch. Being a separate process it never changes the caller's
+# directory.
+
+WS_BIN="${0:A}"
+source "${WS_BIN:h}/../git_workspaces.zsh"
+
+# name|arguments|description — drives dispatch, `ws help` and `ws completion`,
+# so a command cannot exist without being listed and completed.
+WS_COMMANDS=(
+  'create|[--bg] [--no-window] [--repo <repo|path>] [<branch>]|create a workspace from the repo you are in (or --repo)'
+  'add|[--in <workspace>] <repo>...|add repos to the workspace you are in (or --in)'
+  'delete|[-f|--force] [-i|--interactive] [<name|path>... | -]|delete workspaces: worktrees + dir, branches kept (default: the one you are in; -: names from stdin; -i: pick from a checklist)'
+  "purge|[-y|--yes] [-f|--force]|delete every workspace the 'active' hook does not list"
+  'list|[-l|--long] [-d|--dirty]|list workspace names (--long: with their repos and branch; --dirty: --long, marking repos with uncommitted changes, slower)'
+  'repos|[--in <workspace>]|repos in the workspace you are in, and what could be added'
+  'switch|<workspace|repo-dir>|switch to a workspace or one of its repos (runs the switch hook)'
+  'snapshot|[status|rm] [--all] [--force] [<repo>...]|make / inspect the build snapshots new worktrees start from'
+  'pick|[repos]|tv picker over workspaces (repos: over the repos of the one you are in)'
+  'completion|[zsh]|print the line that loads zsh completion (or source completion.zsh yourself)'
+  'help|[<command>]|show this help'
+)
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+# Field 1 is the name, the last field the description, everything between the
+# arguments (which may themselves contain `|`).
+ws_cmd_name() { print -r -- "${1%%|*}"; }
+ws_cmd_desc() { print -r -- "${1##*|}"; }
+ws_cmd_args() { local rest="${1#*|}"; [[ "$rest" == *"|"* ]] && print -r -- "${rest%|*}"; }
+ws_cmd_entry() {
+  local e
+  for e in "${WS_COMMANDS[@]}"; do [[ "${e%%|*}" == "$1" ]] && { print -r -- "$e"; return 0; }; done
+  return 1
+}
+
+ws_usage() {
+  local e width=0 name
+  print -r -- "ws — multi-repo git worktree workspaces"
+  print -r --
+  print -r -- "Usage: ws <command> [args]"
+  print -r --
+  for e in "${WS_COMMANDS[@]}"; do name=${e%%|*}; (( ${#name} > width )) && width=${#name}; done
+  for e in "${WS_COMMANDS[@]}"; do
+    print -r -- "  ${(r:width:)$(ws_cmd_name "$e")}  $(ws_cmd_desc "$e")"
+  done
+  print -r --
+  print -r -- "ws <command> --help shows a command's arguments."
+  print -r -- "Shorthands: wsc = ws create, wsa = ws add, wsd = ws delete, wsp = ws purge."
+}
+
+ws_command_usage() {
+  local e; e=$(ws_cmd_entry "$1") || return 1
+  local args=$(ws_cmd_args "$e")
+  print -r -- "Usage: ws $1${args:+ $args}"
+  print -r -- "  $(ws_cmd_desc "$e")"
+}
+
+# ws_die <command> <message> — a usage error: message + the command's usage, rc 2.
+ws_die() {
+  echo_failure "$2"
+  ws_command_usage "$1" >&2
+  exit 2
+}
+
+# A workspace argument: a bare name is under $WS_ROOT, anything with a slash
+# (or a leading ~) is a path.
+ws_arg_dir() {
+  if [[ "$1" == */* || "$1" == "~"* ]]; then
+    print -r -- "${${1/#\~/$HOME}%/}"
+  else
+    print -r -- "$WS_ROOT/$1"
+  fi
+}
+
+# The workspace a command works on: --in's value, else the one the cwd is in.
+ws_target_workspace() {  # <command> <--in value>
+  local workspace
+  if [[ -n "$2" ]]; then
+    workspace=$(ws_arg_dir "$2")
+    [[ -d "$workspace" ]] || { echo_failure "No such workspace: $workspace"; exit 1; }
+  else
+    workspace=$(_ws_from_pwd)
+    [[ -n "$workspace" ]] || { echo_failure "Not inside a workspace — cd into one under $WS_ROOT, or pass --in <workspace>."; exit 1; }
+  fi
+  print -r -- "$workspace"
+}
+
+# The workspace the tv pickers are looking at ($WS_STATE), else the cwd's.
+ws_picked_workspace() {
+  local workspace=$(cat "$WS_STATE" 2>/dev/null)
+  [[ -z "$workspace" || ! -d "$workspace" ]] && workspace=$(_ws_from_pwd)
+  [[ -n "$workspace" && -d "$workspace" ]] && print -r -- "$workspace"
+}
+
+# Names of the repos (worktrees) in a workspace.
+ws_members() {
+  local d
+  for d in "$1"/*(/N); do [[ -e "$d/.git" ]] && print -r -- "${d:t}"; done
+}
+
+# Main clones under $WS_SRC_ROOT (full paths), minus the workspaces dir itself
+# and any repo already in the workspace given as $1.
+ws_src_repos() {
+  local -a present; local d
+  [[ -n "${1:-}" && -d "$1" ]] && present=(${(f)"$(ws_members "$1")"})
+  for d in "$WS_SRC_ROOT"/*(/N); do
+    [[ -e "$d/.git" ]] || continue
+    [[ "${d:t}" == "${WS_ROOT:t}" ]] && continue
+    (( ${present[(I)${d:t}]} )) && continue
+    print -r -- "$d"
+  done
+}
+
+# If this process stands inside one of the given workspaces, step out: git and
+# the hooks shouldn't run from a directory that is about to vanish. (Only this
+# process moves — the calling shell stays where it is.)
+ws_step_out_of() {
+  local cwd=$(pwd -P) w real
+  for w in "$@"; do
+    real=${w:A}
+    [[ "$cwd" == "$real" || "$cwd" == "$real"/* ]] && { cd -q "$WS_SRC_ROOT"; return; }
+  done
+}
+
+# ── commands ─────────────────────────────────────────────────────────────────
+# Works from the repo's main clone or from inside any of its worktrees: either
+# way the workspace is made from the main clone, on a fresh branch.
+ws_create() {
+  local bg="" no_window="" repo="" branch=""
+  while (( $# )); do
+    case "$1" in
+      --bg)        bg="--bg" ;;
+      --no-window) no_window="--no-window" ;;
+      --repo)      shift; (( $# )) || ws_die create "--repo needs a repo name or path"; repo="$1" ;;
+      --repo=*)    repo="${1#--repo=}" ;;
+      -*)          ws_die create "Unknown option: $1" ;;
+      *)           [[ -n "$branch" ]] && ws_die create "Only one branch, please (got '$branch' and '$1')"; branch="$1" ;;
+    esac
+    shift
+  done
+  if [[ -z "$repo" ]]; then
+    # The first `git worktree list` entry is the main clone, even from a worktree.
+    local -a parts; parts=(${=$(git worktree list 2>/dev/null | head -1)})
+    repo="${parts[1]:-}"
+    [[ -n "$repo" ]] || { echo_failure "Not in a git repo — cd into one, or pass --repo <repo>."; exit 1; }
+  fi
+  if [[ -z "$branch" && -t 0 ]]; then
+    read "branch?Branch for new workspace (repo: ${repo:t}): "
+  fi
+  [[ -n "$branch" ]] || ws_die create "No branch given"
+  _ws_create "$repo" "$branch" $bg $no_window
+}
+
+ws_add() {
+  local in="" picked=""
+  local -a repos
+  while (( $# )); do
+    case "$1" in
+      --in)     shift; (( $# )) || ws_die add "--in needs a workspace"; in="$1" ;;
+      --in=*)   in="${1#--in=}" ;;
+      --picked) picked=1 ;;   # tv: the workspace the picker is looking at
+      -*)       ws_die add "Unknown option: $1" ;;
+      *)        repos+=("$1") ;;
+    esac
+    shift
+  done
+  (( ${#repos} )) || ws_die add "No repo given"
+  local workspace
+  if [[ -n "$picked" ]]; then
+    workspace=$(ws_picked_workspace)
+    [[ -n "$workspace" ]] || { echo_failure "No current workspace"; exit 1; }
+  else
+    workspace=$(ws_target_workspace add "$in") || exit $?
+  fi
+  _ws_add "$workspace" "${repos[@]}"
+}
+
+# Each workspace is deleted independently: a refusal or failure on one doesn't
+# stop the rest; the rc is the last failure's (0 if all went).
+#
+# `-` reads the workspaces from stdin: the first field of each line, so both
+# `ws list` and `ws list --long` output work, filtered however you like —
+#   ws list | grep dd-fix | ws delete -
+# Stdin is only read when asked for with `-`: a bare `ws delete` means "the one
+# I am in", and must not turn into "whatever is on stdin" inside a pipeline.
+#
+# -i puts the candidates in a checklist to mark by hand (ws_checklist) and
+# deletes only the marked ones. The candidates are the workspaces named, or
+# piped in, or — with neither — all of them.
+ws_delete() {
+  local force="" workspace stdin="" line interactive=""
+  local -a workspaces fields
+  while (( $# )); do
+    case "$1" in
+      -f|--force) force=1 ;;
+      -i|--interactive) interactive=1 ;;
+      -)          stdin=1 ;;
+      -*)         ws_die delete "Unknown option: $1" ;;
+      *)          workspaces+=("$(ws_arg_dir "$1")") ;;
+    esac
+    shift
+  done
+  # With -i a pipe needs no `-`: nothing is deleted until you have picked.
+  [[ -n "$interactive" && ${#workspaces} -eq 0 && ! -t 0 ]] && stdin=1
+  if [[ -n "$stdin" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      fields=(${=line})   # an array even for one word: [1] of a scalar is a character
+      (( ${#fields} )) && workspaces+=("$(ws_arg_dir "${fields[1]}")")
+    done
+    if (( ${#workspaces} == 0 )); then
+      echo_warn "Nothing to delete (no workspaces on stdin)."
+      return 0
+    fi
+  fi
+  if [[ -n "$interactive" ]]; then
+    (( ${#workspaces} )) || workspaces=("$WS_ROOT"/*(/N))
+    local -A rows
+    for line in "${(@f)$(_ws_list --long 2>/dev/null)}"; do rows[${line%% *}]=$line; done
+    ws_ck_names=() ws_ck_labels=()
+    for workspace in "${workspaces[@]}"; do
+      if [[ -d "$workspace" ]]; then
+        ws_ck_names+=("$workspace"); ws_ck_labels+=("${rows[${workspace:t}]:-${workspace:t}}")
+      else
+        echo_warn "No such workspace: $workspace — left out"
+      fi
+    done
+    (( ${#ws_ck_names} )) || { echo_warn "No workspaces to choose from."; return 0; }
+    ws_checklist "Mark the workspaces to delete" "delete marked" || { echo_failure "Cancelled — nothing deleted."; return 1; }
+    (( ${#reply} )) || { echo_warn "Nothing marked — nothing deleted."; return 0; }
+    workspaces=("${reply[@]}")
+  fi
+  if (( ${#workspaces} == 0 )); then
+    workspace=$(_ws_from_pwd)
+    if [[ -z "$workspace" ]]; then
+      # Something is piped in but `-` wasn't given: almost certainly a forgotten `-`.
+      [[ -t 0 ]] || ws_die delete "Not inside a workspace, and stdin is only read with '-' — did you mean: ws delete -"
+      ws_die delete "Not inside a workspace — name the ones to delete"
+    fi
+    workspaces=("$workspace")
+  fi
+  # The workspace this command was started in goes last, on its own: its
+  # `deleted` hook may kill the very window we run in, taking us with it — by
+  # then everything else must be finished.
+  local here=$(_ws_from_pwd) last=""
+  local -a others
+  for workspace in "${workspaces[@]}"; do
+    if [[ -n "$here" && "${workspace:A}" == "${here:A}" ]]; then last="$workspace"; else others+=("$workspace"); fi
+  done
+  ws_step_out_of "${workspaces[@]}"
+
+  local rc=0 one_rc
+  local -a failed
+  if (( ${#others} > 1 )); then
+    ws_delete_parallel "${others[@]}"
+  else
+    for workspace in "${others[@]}"; do
+      _ws_delete "$workspace" ${force:+--force}
+      one_rc=$?
+      (( one_rc )) && { rc=$one_rc; failed+=("${workspace:t}"); }
+    done
+  fi
+  if [[ -n "$last" ]]; then
+    _ws_delete "$last" ${force:+--force}
+    one_rc=$?
+    (( one_rc )) && { rc=$one_rc; failed+=("${last:t}"); }
+  fi
+  if (( ${#workspaces} > 1 && ${#failed} )); then
+    echo_failure "${#failed} of ${#workspaces} workspace(s) not deleted: ${(j:, :)failed}"
+  fi
+  return $rc
+}
+
+# ws_checklist <title> <what enter does> — a full-screen checklist on the
+# terminal. Items are $ws_ck_names, shown as $ws_ck_labels; the marked names
+# come back in $reply. Returns 1 if cancelled.
+# Keys and drawing go to /dev/tty, not stdin/stdout, so it works at the end of
+# a pipe. ($WS_TTY, for tests: read the keys from that file, draw nowhere.)
+ws_checklist() {
+  local title="$1" action="$2" tty="${WS_TTY:-/dev/tty}" real=1 in out saved=""
+  [[ -n "${WS_TTY:-}" ]] && real=""
+  if ! { exec {in}<"$tty" } 2>/dev/null; then
+    echo_failure "Interactive mode needs a terminal."
+    return 1
+  fi
+  if [[ -n "$real" ]]; then
+    exec {out}>/dev/tty
+    saved=$(stty -g <&$in)
+    # Keys one at a time, unechoed; Ctrl-C arrives as a key so we can tidy up.
+    stty -icanon -echo -isig min 1 time 0 <&$in
+  else
+    exec {out}>/dev/null
+  fi
+  local n=${#ws_ck_names} cur=1 top=1 rows=24 cols=80 h i key rest line buf count cancelled=""
+  local -a marked size
+  for (( i = 1; i <= n; i++ )); do marked[i]=0; done
+  print -n -u $out -- $'\e[?1049h\e[?25l'         # alternate screen, cursor hidden
+  {
+    while true; do
+      if [[ -n "$real" ]]; then
+        size=($(stty size <&$in 2>/dev/null)); (( ${#size} == 2 )) && rows=${size[1]} cols=${size[2]}
+      fi
+      h=$(( rows - 4 )); (( h < 1 )) && h=1
+      (( cur < 1 )) && cur=1; (( cur > n )) && cur=$n
+      (( cur < top )) && top=$cur
+      (( cur >= top + h )) && top=$(( cur - h + 1 ))
+      count=${#${(M)marked:#1}}
+      buf=$'\e[H\e[J'"$title  ($count of $n marked)"$'\n\n'
+      for (( i = top; i <= n && i < top + h; i++ )); do
+        line="[ ] ${ws_ck_labels[i]}"; (( marked[i] )) && line="[x] ${ws_ck_labels[i]}"
+        line=${line[1,cols-4]}
+        if (( i == cur )); then buf+=$'\e[7m'"> $line"$'\e[0m\n'; else buf+="  $line"$'\n'; fi
+      done
+      line="↑↓ move · space mark · a all · n none · enter $action · q cancel"
+      buf+=$'\n'"${line[1,cols-2]}"
+      print -rn -u $out -- "$buf"
+
+      IFS= read -r -k 1 -u $in key || { cancelled=1; break; }
+      case "$key" in
+        $'\e')
+          rest=""; read -r -t 0.05 -k 2 -u $in rest
+          case "$rest" in
+            "[A") (( cur-- )) ;;
+            "[B") (( cur++ )) ;;
+            "[5") read -r -t 0.05 -k 1 -u $in rest; (( cur -= h )) ;;
+            "[6") read -r -t 0.05 -k 1 -u $in rest; (( cur += h )) ;;
+            "")   cancelled=1; break ;;
+          esac ;;
+        k) (( cur-- )) ;;
+        j) (( cur++ )) ;;
+        " "|x|$'\t') marked[cur]=$(( ! marked[cur] )); (( cur++ )) ;;
+        a) for (( i = 1; i <= n; i++ )); do marked[i]=1; done ;;
+        n) for (( i = 1; i <= n; i++ )); do marked[i]=0; done ;;
+        g) cur=1 ;;
+        G) cur=$n ;;
+        $'\n'|$'\r') break ;;
+        q|$'\x03') cancelled=1; break ;;
+      esac
+    done
+  } always {
+    print -n -u $out -- $'\e[?25h\e[?1049l'
+    [[ -n "$saved" ]] && stty "$saved" <&$in
+    exec {in}<&- {out}>&-
+  }
+  reply=()
+  [[ -n "$cancelled" ]] && return 1
+  for (( i = 1; i <= n; i++ )); do (( marked[i] )) && reply+=("${ws_ck_names[i]}"); done
+  return 0
+}
+
+# Delete several workspaces at once — a delete is mostly waiting (the hooks'
+# network and database calls, removing a big tree) and each workspace's is
+# independent of the others'. Up to $WS_DELETE_JOBS (default 8) run at a time.
+# Sets the caller's rc / failed.
+#
+# On a terminal this is a live display (ws_delete_live); otherwise — piped,
+# scripted, an agent — each one's output is buffered and printed as a block, in
+# the order given, so nothing interleaves. WS_PROGRESS=1 / 0 forces one or the
+# other.
+ws_delete_parallel() {
+  setopt localoptions nobgnice nomonitor
+  local max=${WS_DELETE_JOBS:-8} i out_dir live=""
+  (( max >= 1 )) || max=1
+  case "${WS_PROGRESS:-}" in
+    1) live=1 ;;
+    0) ;;
+    *) [[ -t 1 && "${TERM:-dumb}" != dumb ]] && live=1 ;;
+  esac
+  local -a pids
+  out_dir=$(mktemp -d "${TMPDIR:-/tmp}/ws-delete.XXXXXX") || exit 1
+  {
+    if [[ -n "$live" ]]; then
+      ws_delete_live "$@"
+      return
+    fi
+    _ws_step_top delete "$# workspaces, up to $max at a time"
+    for (( i = 1; i <= $#; i++ )); do
+      (( i > max )) && wait "${pids[i-max]}" 2>/dev/null
+      { _ws_delete "${@[i]}" ${force:+--force}; print -r -- $? >"$out_dir/$i.rc" } >"$out_dir/$i" 2>&1 </dev/null &
+      pids+=($!)
+    done
+    for (( i = 1; i <= $#; i++ )); do
+      wait "${pids[i]}" 2>/dev/null
+      cat "$out_dir/$i"
+      one_rc=$(<"$out_dir/$i.rc") 2>/dev/null || one_rc=1
+      (( one_rc )) && { rc=$one_rc; failed+=("${${@[i]}:t}"); }
+    done
+  } always {
+    rm -rf "$out_dir"
+  }
+}
+
+# What a running delete is doing right now, from the last step it announced in
+# its output: "<emoji> <words>".
+ws_delete_step() {
+  setopt localoptions extendedglob
+  local line step="⏳ starting"
+  for line in "${(@f)$(<"$1")}"; do
+    line=${line//$'\e'\[[0-9;]#m/}
+    case "$line" in
+      "[hook:pre-delete]"*)      step="🔍 pre-delete check" ;;
+      "[hook:.ws-init delete]"*) step="🧹 repo teardown" ;;
+      "[ws:git] "*)              step="🔥 removing ${${line#\[ws:git\] }%%:*}" ;;
+      "[ws:done]"*|"[hook:deleted]"*) step="👋 closing" ;;
+    esac
+  done
+  print -r -- "$step"
+}
+
+# The live display: a line per workspace being deleted, rewritten in place with
+# the step it is on; as each finishes its line becomes final (✅ deleted,
+# ⛔ refused, ❌ failed) and scrolls up, so the redrawn part is never taller
+# than $max + 1 lines however many workspaces there are. The full output of
+# anything that didn't go cleanly is printed at the end.
+# Uses max / out_dir / force / rc / failed from ws_delete_parallel.
+ws_delete_live() {
+  zmodload zsh/datetime zsh/zselect
+  local n=$# i nw=0 next=1 running=0 finished=0 live_lines=0 one out buf line secs
+  local n_ok=0 n_refused=0 n_failed=0 began=$EPOCHREALTIME cols=${COLUMNS:-80}
+  local -a dirs state start problems
+  dirs=("$@")
+  for i in {1..$n}; do
+    state[i]=queued
+    (( ${#dirs[i]:t} > nw )) && nw=${#dirs[i]:t}
+  done
+  print -n -- $'\e[?25l'                       # hide the cursor while we redraw
+  trap 'print -n -- $'"'"'\e[?25h'"'"'; exit 130' INT TERM HUP
+  {
+    while (( finished < n )); do
+      buf=""
+      for (( i = 1; i <= n; i++ )); do          # reap
+        [[ "${state[i]}" == running && -s "$out_dir/$i.rc" ]] || continue
+        one=$(<"$out_dir/$i.rc")
+        secs=$(printf '%.1fs' $(( EPOCHREALTIME - start[i] )))
+        if (( one == 0 )); then
+          state[i]=ok; (( n_ok++ ))
+          if grep -q '⚠' "$out_dir/$i"; then
+            line="✅ ${(r:nw:)dirs[i]:t}  deleted, with warnings  $secs"; problems+=($i)
+          else
+            line="✅ ${(r:nw:)dirs[i]:t}  deleted  $secs"
+          fi
+        elif grep -q 'pre-delete hook said no' "$out_dir/$i"; then
+          state[i]=refused; (( n_refused++ )); rc=$one; failed+=("${dirs[i]:t}"); problems+=($i)
+          line="⛔ ${(r:nw:)dirs[i]:t}  refused by the pre-delete hook (--force overrides)"
+        else
+          state[i]=failed; (( n_failed++ )); rc=$one; failed+=("${dirs[i]:t}"); problems+=($i)
+          line="❌ ${(r:nw:)dirs[i]:t}  failed (rc $one)"
+        fi
+        buf+="  ${line[1,cols-6]}"$'\n'
+        (( running--, finished++ ))
+      done
+      while (( running < max && next <= n )); do  # launch
+        i=$next
+        : >"$out_dir/$i"
+        { _ws_delete "${dirs[i]}" ${force:+--force}; print -r -- $? >"$out_dir/$i.rc" } >"$out_dir/$i" 2>&1 </dev/null &
+        state[i]=running; start[i]=$EPOCHREALTIME
+        (( running++, next++ ))
+      done
+      out=""                                      # redraw
+      (( live_lines )) && out+=$'\e['"${live_lines}A"
+      out+=$'\r\e[J'"$buf"
+      live_lines=0
+      for (( i = 1; i <= n; i++ )); do
+        [[ "${state[i]}" == running ]] || continue
+        line="$(ws_delete_step "$out_dir/$i")"
+        line="${line%% *} ${(r:nw:)dirs[i]:t}  ${line#* }  $(( ${$(( EPOCHREALTIME - start[i] ))%.*} ))s"
+        out+="  ${line[1,cols-6]}"$'\n'
+        (( live_lines++ ))
+      done
+      if (( finished < n )); then
+        line="$finished/$n done · $running running"
+        (( n - next + 1 > 0 )) && line+=" · $(( n - next + 1 )) queued"
+        out+="  ${line[1,cols-6]}"$'\n'
+        (( live_lines++ ))
+      fi
+      print -rn -- "$out"
+      (( finished < n )) && zselect -t 10
+    done
+  } always {
+    print -n -- $'\e[?25h'
+    trap - INT TERM HUP
+  }
+  line="$n_ok deleted"
+  (( n_refused )) && line+=" · $n_refused refused"
+  (( n_failed )) && line+=" · $n_failed failed"
+  print -r -- "  $line  ($(printf '%.1fs' $(( EPOCHREALTIME - began ))))"
+  for i in "${problems[@]}"; do
+    print -r --
+    cat "$out_dir/$i"
+  done
+}
+
+# Purge inactive workspaces: every workspace the user's `active` hook does not
+# list (with no hook, every workspace is a candidate — the per-workspace gates
+# below still apply). Workspaces with uncommitted changes, or that the
+# `pre-delete` hook refuses (e.g. open PRs), are skipped unless --force —
+# committed work is safe either way (branches are kept), but dirt or an open
+# PR's only-copy branch would be lost. --yes skips the confirmation, for
+# non-interactive callers; without it a tty-less run safely aborts at the prompt.
+ws_purge() {
+  local yes="" force=""
+  while (( $# )); do
+    case "$1" in
+      -y|--yes)   yes=1 ;;
+      -f|--force) force=1 ;;
+      *)          ws_die purge "Unknown argument: $1" ;;
+    esac
+    shift
+  done
+
+  # Which workspaces are still "open" is the user's `active` hook's call. If it
+  # can't tell (tmux down, fresh boot…) every workspace would look inactive —
+  # refuse rather than purge the world. No hook at all = no presentation layer
+  # = everything is a candidate.
+  local active hook_rc
+  active=$(_ws_hook active); hook_rc=$?
+  if (( hook_rc == 127 )); then
+    active=""
+  elif (( hook_rc != 0 )); then
+    echo_failure "active hook failed (rc $hook_rc) — can't tell which workspaces are open. Refusing; use ws delete for individual deletes."
+    return 1
+  fi
+
+  local ws short repo dirty label refused
+  local -a purge labels skipped skipped_hook
+  for ws in "$WS_ROOT"/*(/N); do
+    short=${ws:t}
+    print -r -- "$active" | grep -qxF -- "$short" && continue
+    dirty=0
+    for repo in "$ws"/*(/N); do
+      [[ -e "$repo/.git" ]] || continue
+      [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=1
+    done
+    # The pre-delete hook (open PRs, …) gates each candidate; quiet here, the
+    # summary line below reports the skips. _ws_delete asks it again for the
+    # ones actually deleted.
+    refused=0
+    if [[ -z "$force" ]]; then
+      _ws_hook pre-delete WS_NAME="$short" WS_DIR="$ws" WS_ROOT_DIR="$ws" WS_BRANCH="$(_ws_branch "$ws" 2>/dev/null)" >/dev/null 2>&1
+      (( $? == 1 )) && refused=1
+    fi
+    if (( refused )); then
+      skipped_hook+=("$short")
+      continue
+    fi
+    if (( dirty )) && [[ -z "$force" ]]; then
+      skipped+=("$short")
+      continue
+    fi
+    purge+=("$ws")
+    label="$short"
+    (( dirty )) && label="$short (UNCOMMITTED CHANGES)"
+    labels+=("$label")
+  done
+
+  (( ${#skipped} )) && echo_warn "Skipping ${#skipped} with uncommitted changes (use --force to include): ${(j:, :)skipped}"
+  (( ${#skipped_hook} )) && echo_warn "Skipping ${#skipped_hook} refused by the pre-delete hook (use --force to include): ${(j:, :)skipped_hook}"
+  if (( ${#purge} == 0 )); then
+    echo_success "Nothing to purge — every workspace is active."
+    return 0
+  fi
+
+  _ws_step_top purge "inactive workspaces to delete (${#purge}):"
+  for label in "${labels[@]}"; do _ws_detail "$label"; done
+  if [[ -z "$yes" ]] && ! _ws_confirm "Delete these ${#purge} workspace(s)?"; then
+    echo_failure "Aborted — nothing deleted."
+    return 1
+  fi
+
+  ws_step_out_of "${purge[@]}"
+  local rc=0 one_rc
+  local -a failed
+  if (( ${#purge} > 1 )); then
+    ws_delete_parallel "${purge[@]}"
+  else
+    _ws_delete "${purge[1]}" ${force:+--force}
+  fi
+  return 0
+}
+
+ws_list() {
+  local dirty="" long=""
+  while (( $# )); do
+    case "$1" in
+      -d|--dirty) dirty="--dirty" ;;
+      -l|--long)  long="--long" ;;
+      *)          ws_die list "Unknown argument: $1" ;;
+    esac
+    shift
+  done
+  _ws_list $dirty $long
+}
+
+# Built so an agent running inside a workspace can tell which repos are already
+# worktree'd here and which main clones under $WS_SRC_ROOT it could pull in.
+ws_repos() {
+  local in=""
+  while (( $# )); do
+    case "$1" in
+      --in)   shift; (( $# )) || ws_die repos "--in needs a workspace"; in="$1" ;;
+      --in=*) in="${1#--in=}" ;;
+      *)      ws_die repos "Unknown argument: $1" ;;
+    esac
+    shift
+  done
+  local workspace; workspace=$(ws_target_workspace repos "$in") || exit $?
+  local branch=$(_ws_branch "$workspace" 2>/dev/null) r
+  local -a in_ws addable
+  in_ws=(${(f)"$(ws_members "$workspace")"})
+  addable=(${(f)"$(ws_src_repos "$workspace")"})
+
+  print -r -- "Workspace: ${workspace:t}${branch:+  (branch: $branch)}"
+  print -r -- "  dir: $workspace"
+  print -r --
+  print -r -- "In this workspace (USE THESE — never ~/src/<repo>):"
+  if (( ${#in_ws} )); then
+    for r in "${in_ws[@]}"; do print -r -- "  - $r"; done
+  else
+    print -r -- "  (none)"
+  fi
+  print -r --
+  print -r -- "Available to add from $WS_SRC_ROOT:"
+  if (( ${#addable} )); then
+    for r in "${addable[@]}"; do print -r -- "  - ${r:t}"; done
+  else
+    print -r -- "  (none)"
+  fi
+  print -r --
+  print -r -- "To pull one in:  ws add <repo> [repo...]"
+}
+
+# A workspace (name or dir) switches to wherever its repos' .ws-init `switch`
+# phases point; a repo dir inside a workspace switches to that worktree.
+ws_switch() {
+  (( $# == 1 )) && [[ "$1" != -* ]] || ws_die switch "Give one workspace or repo dir"
+  local dir=$(ws_arg_dir "$1")
+  [[ -d "$dir" ]] || { echo_failure "No such workspace or repo dir: $dir"; exit 1; }
+  local root=${WS_ROOT:A}
+  dir=${dir:A}
+  if [[ "${dir:h}" == "$root" ]]; then
+    _ws_switch_workspace "$dir"
+  elif [[ "${dir:h:h}" == "$root" ]]; then
+    _ws_switch_worktree "$dir"
+  else
+    echo_failure "Not a workspace or a repo in one: $dir"
+    exit 1
+  fi
+}
+
+ws_pick() {
+  command -v tv >/dev/null 2>&1 || { echo_failure "tv (television) is not installed — see the README."; exit 1; }
+  case "${1:-}" in
+    "") exec tv ws ;;
+    repos)
+      local workspace=$(_ws_from_pwd)
+      [[ -n "$workspace" ]] || { echo_failure "Not inside a workspace (cd into one under $WS_ROOT first)"; exit 1; }
+      print -r -- "$workspace" > "$WS_STATE"
+      exec tv wt
+      ;;
+    *) ws_die pick "Unknown argument: $1" ;;
+  esac
+}
+
+# Plumbing for the generated completion: candidate names, one per line.
+ws_complete() {
+  local d
+  case "${1:-}" in
+    # name:description, as _describe wants it (colons in the description escaped).
+    commands)   for d in "${WS_COMMANDS[@]}"; do print -r -- "$(ws_cmd_name "$d"):${$(ws_cmd_desc "$d")//:/\\:}"; done ;;
+    workspaces) for d in "$WS_ROOT"/*(/N); do print -r -- "${d:t}"; done ;;
+    repos)      for d in ${(f)"$(ws_src_repos)"}; do print -r -- "${d:t}"; done ;;
+    addable)    for d in ${(f)"$(ws_src_repos "$(_ws_from_pwd)")"}; do print -r -- "${d:t}"; done ;;
+  esac
+}
+
+# Plumbing for the tv channels: what each picker lists, as full paths.
+ws_tv() {
+  local workspace d
+  case "${1:-}" in
+    src-repos) ws_src_repos "${2:-}" ;;
+    worktrees)
+      workspace=$(ws_picked_workspace) || return 0
+      for d in ${(f)"$(ws_members "$workspace")"}; do print -r -- "$workspace/$d"; done
+      ;;
+  esac
+}
+
+# The completion script is completion.zsh, next to the library: a plain file to
+# source, which asks this binary for everything that can change (subcommands,
+# workspaces, repos) when TAB is pressed. `ws completion` prints the line that
+# sources it, for `source <(ws completion)`.
+ws_completion() {
+  case "${1:-zsh}" in
+    zsh) ;;
+    *) ws_die completion "Only zsh completion is available (got '$1')" ;;
+  esac
+  print -r -- "source ${(q)${WS_BIN:h:h}}/completion.zsh"
+}
+
+ws_snapshot_repos() {  # every repo whose .ws-init defines a build phase
+  local d
+  for d in "$WS_SRC_ROOT"/*(/N); do
+    [[ -e "$d/.git" ]] && _ws_snapshot_opted_in "$d" && print -r -- "$d"
+  done
+}
+
+ws_help() {
+  if (( $# )); then
+    ws_command_usage "$1" || { echo_failure "Unknown command: $1"; ws_usage >&2; exit 2; }
+  else
+    ws_usage
+  fi
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+cmd="${1:-help}"
+(( $# )) && shift
+case "$cmd" in
+  -h|--help) cmd=help ;;
+  __complete) ws_complete "$@"; exit 0 ;;
+  __tv)       ws_tv "$@"; exit 0 ;;
+esac
+if ! ws_cmd_entry "$cmd" >/dev/null; then
+  echo_failure "Unknown command: $cmd"
+  ws_usage >&2
+  exit 2
+fi
+if [[ "$cmd" != help ]] && (( ${@[(I)-h|--help]} )); then
+  ws_command_usage "$cmd"
+  exit 0
+fi
+
+case "$cmd" in
+  snapshot)
+    # At the top level, not in a function, so the traps below are the
+    # process's own.
+    #
+    # Meant to run on a schedule (every ~10 min): a run where origin hasn't
+    # moved is just a `git fetch`. Exit status is non-zero if any build failed.
+    # Several repos are snapshotted in parallel (each has its own lock); each
+    # one's output is printed as a block when it finishes, in the order given.
+    case "${1:-}" in
+      "")
+        ws_command_usage snapshot
+        exit 0
+        ;;
+      status)
+        shift
+        typeset -a repos
+        if (( $# )); then
+          for r in "$@"; do repos+=("$(_ws_resolve_main_clone "$r")"); done
+        else
+          repos=(${(f)"$(ws_snapshot_repos)"})
+        fi
+        (( ${#repos} )) || { echo "No repos opted in (no .ws-init defines ws_build)."; exit 0; }
+        for r in "${repos[@]}"; do _ws_snapshot_status "$r"; done
+        ;;
+      rm)
+        shift
+        (( $# )) || ws_die snapshot "rm needs at least one repo"
+        for r in "$@"; do
+          main_clone="$(_ws_resolve_main_clone "$r")"
+          sdir="$(_ws_snapshot_dir "$main_clone")"
+          if [[ -d "$sdir/lock" ]]; then
+            echo_failure "${main_clone:t}: a snapshot is being made — try again later"; continue
+          fi
+          [[ -e "$sdir/checkout/.git" ]] && git -C "$main_clone" worktree remove --force "$sdir/checkout"
+          rm -rf "$sdir" && echo_success "${main_clone:t}: snapshots removed"
+        done
+        ;;
+      *)
+        force=""
+        typeset -a repos
+        for arg in "$@"; do
+          case "$arg" in
+            --force) force="--force" ;;
+            --all) repos+=(${(f)"$(ws_snapshot_repos)"}) ;;
+            -*) echo_failure "Unknown option: $arg"; exit 1 ;;
+            *) repos+=("$arg") ;;
+          esac
+        done
+        (( ${#repos} )) || { echo "Nothing to snapshot."; exit 0; }
+        if (( ${#repos} == 1 )); then
+          _ws_snapshot "${repos[1]}" $force; exit $?
+        fi
+        # One background job per repo, output buffered so blocks don't interleave;
+        # printed in order (a later repo that finished first waits its turn).
+        out_dir=$(mktemp -d "${TMPDIR:-/tmp}/ws-snapshot.XXXXXX")
+        trap 'kill ${pids[@]} 2>/dev/null; rm -rf "$out_dir"' EXIT
+        trap 'exit 130' INT TERM HUP
+        typeset -a pids
+        for i in {1..${#repos}}; do
+          _ws_snapshot "${repos[i]}" $force >"$out_dir/$i" 2>&1 &
+          pids+=($!)
+        done
+        failed=0
+        for i in {1..${#repos}}; do
+          wait "${pids[i]}" || failed=1
+          cat "$out_dir/$i"
+        done
+        pids=()
+        exit $failed
+        ;;
+    esac
+    ;;
+  *) "ws_$cmd" "$@" ;;
+esac
